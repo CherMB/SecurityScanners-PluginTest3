@@ -2,91 +2,103 @@ pipeline {
     agent any
 
     environment {
-        CODEQL_URL = "https://github.com/github/codeql-action/releases/latest/download/codeql-bundle-linux64.tar.gz"
-        CODEQL_DIR = "${env.WORKSPACE}/codeql"
-        SOURCE_DIR = "${env.WORKSPACE}/test-go-project"
-        DB_NAME = "my-app-db-1"
-        SARIF_OUTPUT = "result1.sarif"
-        GO_VERSION = "1.21.5"
-        GO_DIR = "${env.WORKSPACE}/go"
-        GOROOT = "${env.WORKSPACE}/go"
-        GOPATH = "${env.WORKSPACE}/go-packages"
-        PATH = "${env.WORKSPACE}/go/bin:${env.PATH}"
+        PYTHON_URL = "https://github.com/indygreg/python-build-standalone/releases/download/20240107/cpython-3.11.7+20240107-x86_64-unknown-linux-gnu-install_only.tar.gz"
+        PYTHON_DIR = "${env.WORKSPACE}/python"
+        VENV_DIR = "${env.WORKSPACE}/venv"
+        CHECKOV_REPORT = "checkov-report.sarif"
+        CHECKOV_TARGET_FILE = "${env.WORKSPACE}/minimain.tf"  
+        CHECKOV_DISABLE_GUIDE = "true"
+        BC_API_KEY = ""
+        PRISMA_API_URL = ""
     }
 
     stages {
-        stage('Install Go') {
+        // Step 1: Download and set up prebuilt Python binary
+        stage('Download Prebuilt Python') {
             steps {
-                echo "⬇️ Installing Go..."
+                echo ":arrow_down: Downloading prebuilt Python binary..."
                 sh '''
-                    # Ensure bash is used
-                    export GO_TEMP_DIR=$(mktemp -d)
+                    mkdir -p $PYTHON_DIR
+                    cd $PYTHON_DIR
+                    curl -L -o python.tar.gz $PYTHON_URL
+                    tar -xzf python.tar.gz --strip-components=1
+                    echo ":white_check_mark: Python extracted to: $PYTHON_DIR"
+                '''
+            }
+        }
 
-                    # Downloading Go for ARM architecture
-                    curl -LO "https://go.dev/dl/go1.21.5.linux-arm64.tar.gz"
+        // Step 2: Verify Python & Pip installation
+        stage('Verify Python & Pip') {
+            steps {
+                sh '''
+                    $PYTHON_DIR/bin/python3.11 --version
+                    $PYTHON_DIR/bin/pip3.11 --version
+                '''
+            }
+        }
 
-                    # Ensure the file is downloaded correctly
-                    if [ ! -f go1.21.5.linux-arm64.tar.gz ]; then
-                        echo "Error: Go tarball not found."
-                        exit 1
+        // Step 3: Create Virtual Environment for Pipenv
+        stage('Create Virtual Environment') {
+            steps {
+                echo "🐍 Creating virtual environment if missing..."
+                sh '''
+                    if [ ! -d "$VENV_DIR" ]; then
+                        $PYTHON_DIR/bin/python3.11 -m venv "$VENV_DIR"
+                    else
+                        echo "✅ Virtualenv already exists."
                     fi
-
-                    # Extract Go
-                    tar -xzf go1.21.5.linux-arm64.tar.gz -C "$GO_TEMP_DIR"
-                    
-                    # Remove old Go installation and move the new one
-                    rm -rf "$GO_DIR"
-                    mv "$GO_TEMP_DIR/go" "$GO_DIR"
-                    echo "✅ Go installed at $GO_DIR"
                 '''
             }
         }
 
-        stage('Download and Extract CodeQL') {
+        // Step 4: Install Pipenv if missing
+        stage('Install Pipenv if Missing') {
             steps {
-                echo "⬇️ Downloading CodeQL bundle..."
+                echo "📦 Installing Pipenv if missing..."
                 sh '''
-                    mkdir -p "$CODEQL_DIR"
-                    curl -L "$CODEQL_URL" -o codeql-bundle.tar.gz
-                    tar -xzf codeql-bundle.tar.gz -C "$CODEQL_DIR" --strip-components=1
-                    echo "✅ CodeQL installed to $CODEQL_DIR"
+                    source "$VENV_DIR/bin/activate"
+                    if ! pip show pipenv > /dev/null 2>&1; then
+                        pip install pipenv
+                    else
+                        echo "✅ Pipenv already installed."
+                    fi
                 '''
             }
         }
 
-        stage('Create CodeQL Database') {
+        // Step 5: Install Checkov via Pipenv
+        stage('Install Checkov via Pipenv') {
             steps {
-                echo "📦 Creating CodeQL database from source..."
+                echo "📦 Installing Checkov using Pipenv..."
                 sh '''
-                    rm -rf "$DB_NAME"
-                    export PATH="$GO_DIR/bin:$PATH"
-                    export GOROOT="$GO_DIR"
-                    export GOPATH="$GOPATH"
-                    "$CODEQL_DIR/codeql" database create "$DB_NAME" \
-                      --language=go \
-                      --source-root="$SOURCE_DIR"
+                    source "$VENV_DIR/bin/activate"
+                    pip install certifi
+                    pipenv install checkov
+                    echo "✅ Checkov and certifi installed."
                 '''
             }
         }
 
-        stage('Analyze Code with CodeQL') {
+        // Step 6: Run Checkov Scan
+        stage('Run Checkov Scan') {
             steps {
-                echo "🔍 Running CodeQL analysis..."
+                echo "🚨 Running Checkov scan in SARIF mode..."
                 sh '''
-                    "$CODEQL_DIR/codeql" database analyze "$DB_NAME" \
-                      codeql/go-queries \
-                      --format=sarifv2.1.0 \
-                      --output="$SARIF_OUTPUT"
+                    source "$VENV_DIR/bin/activate"
+                    export SSL_CERT_FILE=$(python -m certifi)
+                    # Run Checkov on the specific file ($CHECKOV_TARGET_FILE)
+                    pipenv run checkov -f "$CHECKOV_TARGET_FILE" -o sarif || true
                 '''
             }
         }
 
+        // Step 7: Display SARIF Report
         stage('Display SARIF Report') {
             steps {
-                echo "📄 SARIF Report Preview:"
+                echo "📄 Displaying SARIF report:"
                 sh '''
-                    echo "=== SARIF Report Preview ==="
-                    head -n 20 "$SARIF_OUTPUT" || echo "SARIF not generated"
+                    echo "=== Checkov SARIF Report (First 20 lines) ==="
+                    head -n 20 "results.sarif"
                 '''
             }
         }
@@ -94,7 +106,7 @@ pipeline {
 
     post {
         always {
-            archiveArtifacts artifacts: "${SARIF_OUTPUT}", fingerprint: true
+            archiveArtifacts artifacts: "results.sarif", fingerprint: true
         }
     }
 }
